@@ -59,7 +59,19 @@
     "3052": {nom: "Terminal Ferry",      places: 3,  numero: 54},
     "3053": {nom: "Le Fort Vert",        places: 3,  numero: 77},
     "3054": {nom: "Garennes",            places: 3,  numero: 44},
-    "3055": {nom: "Les Oyats",           places: 3,  numero: 72}
+    "3055": {nom: "Les Oyats",           places: 3,  numero: 72},
+    "3062": {nom: "Marck Mairie",        places: 3,  numero: 32},
+    "3063": {nom: "Dryades",             places: 3,  numero: 38},
+    "3064": {nom: "Marck Stade",         places: 3,  numero: 33},
+    "3065": {nom: "Marcel Doret",        places: 3,  numero: 37},
+    "3066": {nom: "Normandie Niémen",    places: 3,  numero: 45},
+    "3067": {nom: "Détroit",             places: 3,  numero: 47},
+    "3068": {nom: "Sangatte Mairie",     places: 3,  numero: 29},
+    "3069": {nom: "Jean Macé",           places: 3,  numero: 67},
+    "3070": {nom: "Lafayette",           places: 3,  numero: 01},   
+    "3071": {nom: "Concervatoire",       places: 3,  numero: 36},
+    "3072": {nom: "Valmy",               places: 3,  numero: 65},
+    "3073": {nom: "Collège de Blériot",  places: 3,  numero: 76}
   };
 
   function centroid(path) {
