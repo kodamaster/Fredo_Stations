@@ -71,7 +71,25 @@
     "3070": {nom: "Lafayette",           places: 3,  numero: 01},   
     "3071": {nom: "Concervatoire",       places: 3,  numero: 36},
     "3072": {nom: "Valmy",               places: 3,  numero: 65},
-    "3073": {nom: "Collège de Blériot",  places: 3,  numero: 76}
+    "3073": {nom: "Collège de Blériot",  places: 3,  numero: 76},
+    "3074": {nom: "Eglise des Hemmes",   places: 3,  numero: 55},
+    "3076": {nom: "Cité Europe",         places: 6,  numero: 81},
+    "3077": {nom: "Eglise de Frethun",   places: 3,  numero: 58},
+    "3078": {nom: "Briqueterie",         places: 3,  numero: 59},  
+    "3079": {nom: "Sainte Marguerite",   places: 3,  numero: 57},
+    "3080": {nom: "Mairie de Nielles",   places: 3,  numero: 56},
+    "3081": {nom: "Mairie de Saint-Tricat",  places: 3,  numero: 73},
+    "3082": {nom: "Rue du marais",       places: 3,  numero: 74},
+    "3083": {nom: "Allée des Lys",       places: 3,  numero: 80},
+    "3084": {nom: "Bergenias",           places: 3,  numero: 62},
+    "3085": {nom: "Allée des Bleuets",   places: 3,  numero: 79},
+    "3086": {nom: "Banc Valois",         places: 6,  numero: 49},
+    "3087": {nom: "Pont à vaches",       places: 3,  numero: 50},
+    "3088": {nom: "Batelage",            places: 3,  numero: 53},
+    "3091": {nom: "Mairie des Attaques", places: 3,  numero: 60},
+    "3092": {nom: "Chemin du contre halage",   places: 3,  numero: 61},
+    "3093": {nom: "Jean Bosco",          places: 3,  numero: 51},
+    "3094": {nom: "4 vents",             places: 3,  numero: 52}
   };
 
   function centroid(path) {
