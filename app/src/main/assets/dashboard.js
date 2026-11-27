@@ -3,11 +3,14 @@
   const bikes = __DATA__.b;
   const zonesRaw = bikes.zones;
   const bikesCoords = bikes.bikes;
-  // Locations en cours (clients + techniciens, même liste côté back-office).
-  // Chaque location : { trip, ids:[numéros du vélo], station, start:[lat,lng]|null, type }
-  const activeRentals = (__DATA__.r || []).filter(r => r && Array.isArray(r.ids) && r.ids.length > 0);
+  const activeRentals = (__DATA__.r || []).filter(r => r.id && /^\d{4,6}$/.test(r.id));
+  const activeRentalIds = activeRentals.map(r => r.id);
   const clientRentals = activeRentals.filter(r => r.type !== 'maintenance');
-  const maintenanceRentals = activeRentals.filter(r => r.type === 'maintenance');
+  const maintenanceRentals = activeRentals.filter(r => {
+    if (r.type !== 'maintenance') return false;
+      const sc = (r.station || '').replace(/^(Départ|Depart)\s*/i, '').trim();
+      return !sc.match(/^-?\d+\.\d+\s+-?\d+\.\d+$/);
+  });
   const RADIUS = 50;
   const ZONE_NAMES = {
     "2888": {nom: "Nation",              places: 6,  numero: 24},
@@ -86,8 +89,7 @@
     "3091": {nom: "Mairie des Attaques", places: 3,  numero: 60},
     "3092": {nom: "Chemin du contre halage",   places: 3,  numero: 61},
     "3093": {nom: "Jean Bosco",          places: 3,  numero: 51},
-    "3094": {nom: "4 vents",             places: 3,  numero: 52},
-    "3098": {nom: "Gavet",               places: 3,  numero: 43}
+    "3094": {nom: "4 vents",             places: 3,  numero: 52}
   };
 
   function centroid(path) {
@@ -116,14 +118,7 @@
   const counts = {};
   Object.keys(ZONES).forEach(id => counts[id] = []);
 
-  // Un vélo loué n'est plus dans sa station, même si sa dernière position GPS y est
-  // encore : on l'exclut directement grâce à son numéro (présent dans la location).
-  const rentedIds = new Set(activeRentals.flatMap(r => r.ids));
-  const seenIds = new Set();    // tous les numéros présents dans les positions (même hors zone)
-  const removedById = {};       // zone -> nb de vélos loués retirés par leur numéro
-
   Object.entries(bikesCoords).forEach(([coord, ids]) => {
-    ids.forEach(id => seenIds.add(id));
     const filteredIds = ids.filter(id => id.length === 4);
     if (filteredIds.length === 0) return;
     const [lat, lng] = coord.split(',').map(Number);
@@ -132,10 +127,7 @@
       const d = haversine(lat, lng, z.centroid.lat, z.centroid.lng);
       if (d < RADIUS && d < bestDist) { bestDist = d; bestId = id; }
     }
-    if (!bestId) return;
-    const here = filteredIds.filter(id => !rentedIds.has(id));
-    removedById[bestId] = (removedById[bestId] || 0) + (filteredIds.length - here.length);
-    counts[bestId].push(...here);
+    if (bestId) counts[bestId].push(...filteredIds);
   });
 
   function normStation(s) {
@@ -143,112 +135,43 @@
       .normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   }
 
-  // Secours : seulement si AUCUN numéro de vélo loué n'apparaît dans les positions
-  // (numéros non comparables entre la liste des locations et celle des positions).
-  // On retire alors, pour chaque location, un vélo de sa station de départ, retrouvée
-  // par le GPS de départ puis, à défaut, par le nom. Si les numéros sont comparables,
-  // un vélo loué absent d'une station est simplement déjà parti : rien à retirer.
-  const idsComparable = activeRentals.some(r => r.ids.some(id => seenIds.has(id)));
-  let removedByFallback = 0;
-
-  function zoneIdForRental(r) {
-    if (r.start && r.start.length === 2) {
-      let best = null, bestDist = Infinity;
-      for (const [id, z] of Object.entries(ZONES)) {
-        const d = haversine(r.start[0], r.start[1], z.centroid.lat, z.centroid.lng);
-        if (d < RADIUS * 2 && d < bestDist) { bestDist = d; best = id; }
-      }
-      if (best) return best;
-    }
+  const takenPerStation = {};
+  [...clientRentals, ...maintenanceRentals].forEach(r => {
     const key = normStation(r.station);
-    return Object.keys(ZONES).find(id => normStation(ZONES[id].nom) === key) || null;
-  }
-
-  if (!idsComparable) {
-    const takenPerZone = {};
-    activeRentals.forEach(r => {
-      const zid = zoneIdForRental(r);
-      if (zid) takenPerZone[zid] = (takenPerZone[zid] || 0) + 1;
-    });
-    Object.entries(takenPerZone).forEach(([id, taken]) => {
-      const before = counts[id].length;
-      counts[id] = counts[id].slice(0, Math.max(0, before - taken));
-      removedByFallback += before - counts[id].length;
-    });
-  }
-  const removedFromStations = Object.values(removedById).reduce((s, n) => s + n, 0) + removedByFallback;
-
-  // ── FREDO : vélos par zone (hors vélos en location, déjà retirés ci-dessus) ──
-  const fredoByNumero = {};
-  Object.entries(ZONES)
-    .filter(([id]) => ZONE_NAMES[id])
-    .forEach(([id, z]) => {
-      fredoByNumero[z.numero] = { nom: z.nom, places: z.places, bikes: counts[id] };
-    });
-  const fredoEnStation = Object.values(fredoByNumero).reduce((s, f) => s + f.bikes.length, 0);
-  const enLocation = clientRentals.length + maintenanceRentals.length;
-
-  // ── VEL'IN : vélos par station, lus dans le JSON public ─────────────────────
-  // Structure : stand[] → { id, name, rsus[] → { id, rsulock[] → { bike: {id} | null } } }
-  // Un vélo = un emplacement (rsulock) dont "bike" n'est pas null.
-  // Le numéro de station est le préfixe du nom ("01 : Lafayette"), le même que
-  // le "numero" des zones Fredo : c'est la clé de jointure entre les deux sources.
-  const velinOK = !!(__DATA__.v && Array.isArray(__DATA__.v.stand));
-
-  function decodeName(raw) {
-    const s = String(raw == null ? '' : raw).replace(/\+/g, ' ');
-    try { return decodeURIComponent(s); } catch (e) { return s; }
-  }
-
-  const velinByNumero = {};
-  if (velinOK) {
-    __DATA__.v.stand.forEach(s => {
-      const full = decodeName(s.name).trim();
-      const m = full.match(/^(\d+)\s*[:\-]\s*(.*)$/);
-      const numero = m ? parseInt(m[1], 10) : parseInt(s.id, 10);
-      if (!Number.isFinite(numero)) return;
-      const bikes = [];
-      (s.rsus || []).forEach(r => (r.rsulock || []).forEach(l => {
-        if (l && l.bike) bikes.push(String(l.bike.id));
-      }));
-      velinByNumero[numero] = { nom: (m ? m[2] : full) || ('Station ' + numero), bikes };
-    });
-  }
-  const velinTotal = Object.values(velinByNumero).reduce((s, v) => s + v.bikes.length, 0);
-
-  // ── FUSION : une ligne par numéro de station, présent dans l'une ou l'autre source ──
-  const allNumeros = new Set([...Object.keys(fredoByNumero), ...Object.keys(velinByNumero)].map(Number));
-  const baseRows = [...allNumeros].map(numero => {
-    const v = velinByNumero[numero];   // undefined = pas de station Vel'in (ou source indisponible)
-    const f = fredoByNumero[numero];   // undefined = pas de zone Fredo
-    return {
-      numero,
-      nom: (v && v.nom) || (f && f.nom) || ('Station ' + numero),
-      velin: v ? v.bikes : null,
-      fredo: f ? f.bikes : null,
-      places: f ? f.places : 0,
-      total: (v ? v.bikes.length : 0) + (f ? f.bikes.length : 0)
-    };
+    takenPerStation[key] = (takenPerStation[key] || 0) + 1;
   });
-  const grandTotal = baseRows.reduce((s, r) => s + r.total, 0);
+
+  Object.entries(ZONES).forEach(([id, z]) => {
+    const taken = takenPerStation[normStation(z.nom)] || 0;
+    if (taken > 0 && counts[id] && counts[id].length > 0) {
+      counts[id] = counts[id].slice(0, Math.max(0, counts[id].length - taken));
+    }
+  });
+
+  const enStation = Object.entries(counts)
+    .filter(([id]) => ZONE_NAMES[id])
+    .reduce((s,[,v]) => s+v.length, 0);
+  const enLocation = clientRentals.length + maintenanceRentals.length;
+  const total = enStation + enLocation;
+  const enLocationClient = clientRentals.length;
+  const enLocationMaint = maintenanceRentals.length;
   const now = new Date().toLocaleTimeString('fr-FR', {hour:'2-digit', minute:'2-digit'});
+  const baseRows = Object.entries(ZONES)
+    .filter(([id]) => ZONE_NAMES[id])
+    .map(([id,z]) => ({id, nom:z.nom, places:z.places, numero:z.numero, bikes:counts[id]}));
 
   function sortRows(mode) {
     const arr = baseRows.slice();
     if (mode === 'numero') {
       arr.sort((a,b) => a.numero - b.numero);
     } else if (mode === 'fillDesc') {
-      arr.sort((a,b) => b.total - a.total || a.numero - b.numero);
+      arr.sort((a,b) => b.bikes.length - a.bikes.length);
     } else if (mode === 'fillAsc') {
-      arr.sort((a,b) => a.total - b.total || a.numero - b.numero);
+      arr.sort((a,b) => a.bikes.length - b.bikes.length);
     } else {
       arr.sort((a,b) => a.nom.localeCompare(b.nom, 'fr', {sensitivity:'base'}));
     }
     return arr;
-  }
-
-  function esc(s) {
-    return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   }
 
   // ── THÈMES ──────────────────────────────────────────────────────────────────
@@ -363,16 +286,6 @@
     .blbl{font-size:10px;color:${th.muted};text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px}
     .bgrid{display:flex;flex-wrap:wrap;gap:6px}
     .pill{background:${th.pillBg};border:1px solid ${th.pillBorder};border-radius:7px;padding:5px 10px;font-size:12px;font-family:monospace;color:${th.text}}
-    .stats{grid-template-columns:repeat(3,1fr)}
-    .sbody{padding-top:12px}
-    .col{width:44px;text-align:center;flex-shrink:0}
-    .cn.total{font-size:24px}
-    .legend{display:flex;align-items:center;padding:0 14px 2px;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:${th.muted}}
-    .legend-name{flex:1}
-    .chev-space{width:24px;flex-shrink:0}
-    .sr{gap:0}
-    .sr .chev{margin-left:8px}
-    .warn{margin:0 12px 8px;padding:10px 12px;border-radius:10px;background:${th.amberDim};color:${th.amber};font-size:12px;line-height:1.4}
     `;
   }
 
@@ -414,17 +327,26 @@
     renderPage();
   };
 
-  function pills(list, emptyMsg) {
-    return list && list.length > 0
-      ? list.map(b => `<span class="pill">${esc(b)}</span>`).join('')
-      : `<span style="color:${t().muted};font-size:13px">${emptyMsg}</span>`;
+  function rentalRows(list, color) {
+    return list.map(r => {
+      const stationClean = (r.station || '').replace(/^(D\u00e9part|Depart)\s*/i, '').trim();
+      const coordMatch = stationClean.match(/^-?\d+\.\d+\s+-?\d+\.\d+$/);
+      const stationLabel = coordMatch ? 'Hors zone' : (stationClean || 'Inconnue');
+      return `
+      <div style="display:grid;grid-template-columns:65px 1fr 105px;gap:6px;margin-bottom:6px;align-items:center">
+        <span class="pill" style="border-color:${color}">${r.id}</span>
+        <span class="pill" style="text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-color:${color}">${stationLabel}</span>
+        <span class="pill" style="letter-spacing:-0.5px;font-size:11px;border-color:${color}">${r.heure}</span>
+      </div>`;
+    }).join('');
   }
 
-  function cell(list, color) {
-    // null = cette source n'a pas de station avec ce numéro (ou est indisponible)
-    return list === null
-      ? `<div class="col"><div class="cn" style="color:${t().muted}">–</div></div>`
-      : `<div class="col"><div class="cn" style="color:${color}">${list.length}</div></div>`;
+  function rentalHeader() {
+    return `<div style="display:grid;grid-template-columns:65px 1fr 105px;gap:6px;margin-bottom:8px;margin-top:12px">
+      <div style="font-size:10px;color:${t().muted};text-transform:uppercase;letter-spacing:.5px;margin-left:3px">Numéro</div>
+      <div style="font-size:10px;color:${t().muted};text-transform:uppercase;letter-spacing:.5px;margin-left:3px">Départ</div>
+      <div style="font-size:10px;color:${t().muted};text-transform:uppercase;letter-spacing:.5px;margin-left:3px">Date</div>
+    </div>`;
   }
 
   function renderPage() {
@@ -433,7 +355,7 @@
 
     let html = `<style>${buildCSS(th)}</style>
   <div class="header">
-    <div class="title">Vel'in <span>+</span> Fredo</div>
+    <div class="title">Fredo Stations</div>
     <div style="font-size:11px;color:${th.muted};margin-right:8px">Mise à jour à ${now}</div>
     <div class="tbtn" onclick="switchTheme()" title="Changer de thème">${th.toggleIcon}</div>
     <div class="rbtn" onclick="reload()">
@@ -444,48 +366,131 @@
     </div>
   </div>
   <div class="stats">
-    <div class="stat"><div><div class="sv" style="color:${th.accent}">${velinOK ? velinTotal : '–'}</div><div class="sl">Vel'in</div></div></div>
-    <div class="stat"><div><div class="sv" style="color:${th.purple}">${fredoEnStation}</div><div class="sl">Fredo</div></div></div>
-    <div class="stat"><div><div class="sv">${grandTotal}</div><div class="sl">Total</div></div></div>
-  </div>
-  <div class="upd">${rows.length} stations · ${enLocation} location${enLocation > 1 ? 's' : ''} en cours lue${enLocation > 1 ? 's' : ''}${maintenanceRentals.length > 0 ? ' (dont ' + maintenanceRentals.length + ' technicien' + (maintenanceRentals.length > 1 ? 's' : '') + ')' : ''}${enLocation > 0 ? ' · ' + removedFromStations + ' vélo' + (removedFromStations > 1 ? 's' : '') + ' retiré' + (removedFromStations > 1 ? 's' : '') + ' des stations' + (!idsComparable ? ' (par station de départ)' : '') : ''}</div>
-  ${velinOK ? '' : `<div class="warn">Données Vel'in indisponibles : seuls les vélos Fredo sont affichés. Actualisez pour réessayer.</div>`}
-  <div class="stations">
-    <div class="sortbar">
-      <div class="sortbtn ${currentSort==='numero'?'active':''}" onclick="setSort('numero')">N° station</div>
-      <div class="sortbtn ${currentSort==='alpha'?'active':''}" onclick="setSort('alpha')">A - Z</div>
-      <div class="sortbtn ${currentSort==='fillDesc'?'active':''}" onclick="setSort('fillDesc')">Total +</div>
-      <div class="sortbtn ${currentSort==='fillAsc'?'active':''}" onclick="setSort('fillAsc')">Total -</div>
+    <div class="stat">
+      <div class="stat-ico" style="background:${th.accentDim}">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="${th.accent}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="5.5" cy="17.5" r="3.5"/><circle cx="18.5" cy="17.5" r="3.5"/>
+          <path d="M15 6a1 1 0 100-2 1 1 0 000 2z"/>
+          <path d="M12 17.5V14l-3-3 4-3 2 3h3"/>
+        </svg>
+      </div>
+      <div><div class="sv">${total}</div><div class="sl">Vélos</div></div>
     </div>
-    <div class="legend">
-      <div class="legend-name">Station</div>
-      <div class="col" style="color:${th.accent}">Vel'in</div>
-      <div class="col" style="color:${th.purple}">Fredo</div>
-      <div class="col">Total</div>
-      <div class="chev-space"></div>
-    </div>`;
+    <div class="stat">
+      <div class="stat-ico" style="background:${th.accentDim}">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="${th.accent}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 21s-7-6.1-7-11.5A7 7 0 0119 9.5C19 14.9 12 21 12 21z"/>
+          <circle cx="12" cy="9.5" r="2.5"/>
+        </svg>
+      </div>
+      <div><div class="sv">${rows.length}</div><div class="sl">Stations</div></div>
+    </div>
+  </div>
+  <div class="stations">`;
 
-    rows.forEach(r => {
-      const id = 'st' + r.numero;
-      const numLabel = (r.numero < 10 ? '0' : '') + r.numero;
+    {
       html += `
-    <div class="station">
-      <div class="sh" onclick="toggle('${id}')">
+    <div class="station" style="border-style:solid">
+      <div class="sh" onclick="toggle('rental-client')">
         <div class="sl2">
-          <div style="min-width:0"><div class="sn">${esc(r.nom)}</div><div class="sm">N° ${numLabel}</div></div>
+          <div class="ico" style="background:${th.purpleDim}">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="${th.purple}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>
+            </svg>
+          </div>
+          <div><div class="sn" style="color:${th.purple}">Locations clients</div><div class="sm">en cours</div></div>
         </div>
         <div class="sr">
-          ${cell(r.velin, th.accent)}
-          ${cell(r.fredo, th.purple)}
-          <div class="col"><div class="cn total" style="color:${r.total === 0 ? th.red : th.text}">${r.total}</div></div>
-          <svg id="chev-${id}" class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+          <div><div class="cn" style="color:${th.purple}">${clientRentals.length}</div><div class="cb">vélos</div></div>
+          <span class="dot purple"></span>
+          <svg id="chev-rental-client" class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
         </div>
       </div>
-      <div class="sbody" id="body-${id}">
-        <div class="blbl" style="color:${th.accent}">Vel'in — numéros des vélos</div>
-        <div class="bgrid">${r.velin === null ? `<span style="color:${th.muted};font-size:13px">${velinOK ? "Pas de station Vel'in" : "Indisponible"}</span>` : pills(r.velin, 'Aucun vélo')}</div>
-        <div class="blbl" style="color:${th.purple};margin-top:12px">Fredo — numéros des vélos${r.places ? ' (' + r.places + ' places)' : ''}</div>
-        <div class="bgrid">${r.fredo === null ? `<span style="color:${th.muted};font-size:13px">Pas de zone Fredo</span>` : pills(r.fredo, 'Aucun vélo')}</div>
+      <div class="sbody" id="body-rental-client">
+        ${clientRentals.length > 0 ? rentalHeader()+rentalRows(clientRentals, th.purple) : `<div style="padding:12px 0;color:${th.muted};font-size:13px">Aucune location en cours</div>`}
+      </div>
+    </div>`;
+    }
+
+    {
+      html += `
+    <div class="station" style="border-style:solid;margin-bottom:12px">
+      <div class="sh" onclick="toggle('rental-maint')">
+        <div class="sl2">
+          <div class="ico" style="background:${th.amberDim}">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="${th.amber}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2.5 15V11.5h8V15"/>
+              <path d="M10.5 15V6.5h4l4 4V15"/>
+              <path d="M2.5 15h1"/>
+              <path d="M20.5 15h1"/>
+              <path d="M12.5 15h4"/>
+              <circle cx="6.5" cy="17.5" r="2"/>
+              <circle cx="17" cy="17.5" r="2"/>
+            </svg>
+          </div>
+          <div><div class="sn" style="color:${th.amber}">Régulation</div><div class="sm">en cours</div></div>
+        </div>
+        <div class="sr">
+          <div><div class="cn" style="color:${th.amber}">${maintenanceRentals.length}</div><div class="cb">vélos</div></div>
+          <span class="dot low"></span>
+          <svg id="chev-rental-maint" class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+        </div>
+      </div>
+      <div class="sbody" id="body-rental-maint">
+        ${maintenanceRentals.length > 0 ? rentalHeader()+rentalRows(maintenanceRentals, th.amber) : `<div style="padding:12px 0;color:${th.muted};font-size:13px">Aucune location en cours</div>`}
+      </div>
+    </div>`;
+    }
+
+    html += `
+  <div class="sortbar">
+    <div class="sortbtn ${currentSort==='numero'?'active':''}" onclick="setSort('numero')">N° station</div>
+    <div class="sortbtn ${currentSort==='alpha'?'active':''}" onclick="setSort('alpha')">A - Z</div>
+    <div class="sortbtn ${currentSort==='fillDesc'?'active':''}" onclick="setSort('fillDesc')">Vélos +</div>
+    <div class="sortbtn ${currentSort==='fillAsc'?'active':''}" onclick="setSort('fillAsc')">Vélos -</div>
+  </div>`;
+
+    rows.forEach(r => {
+      const pct = r.places > 0 ? Math.round(r.bikes.length / r.places * 100) : 0;
+      const bc = pct === 0 ? th.red : pct >= 100 ? th.red : pct <= 30 ? th.amber : th.green;
+      const badge = r.bikes.length === 0
+        ? `<span class="dot empty"></span>`
+        : r.bikes.length <= r.places * .3
+        ? `<span class="dot low"></span>`
+        : r.bikes.length >= r.places
+        ? `<span class="dot empty"></span>`
+        : `<span class="dot ok"></span>`;
+      const pills = r.bikes.length > 0
+        ? r.bikes.map(b => `<span class="pill">${b}</span>`).join('')
+        : `<span style="color:${th.muted};font-size:13px">Aucun vélo</span>`;
+
+      html += `
+    <div class="station">
+      <div class="sh" onclick="toggle('${r.id}')">
+        <div class="sl2">
+          <div class="ico">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="${th.accent}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 21s-7-6.1-7-11.5A7 7 0 0119 9.5C19 14.9 12 21 12 21z"/>
+              <circle cx="12" cy="9.5" r="2.5"/>
+            </svg>
+          </div>
+          <div><div class="sn">${r.nom}</div><div class="sm">${r.places} places</div></div>
+        </div>
+        <div class="sr">
+          <div><div class="cn">${r.bikes.length}</div><div class="cb">vélos</div></div>
+          ${badge}
+          <svg id="chev-${r.id}" class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 9l6 6 6-6"/>
+          </svg>
+        </div>
+      </div>
+      <div class="sbody" id="body-${r.id}">
+        <div class="bar-row">
+          <div class="bar-bg"><div class="bar-fill" style="width:${Math.min(pct,100)}%;background:${bc}"></div></div>
+          <span class="bpct">${pct}%</span>
+        </div>
+        <div class="blbl">Numéros des vélos</div>
+        <div class="bgrid">${pills}</div>
       </div>
     </div>`;
     });
