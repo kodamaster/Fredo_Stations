@@ -12,14 +12,26 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+
 public class MainActivity extends Activity {
 
     private WebView webView;
     private View overlay;
     private static final String BACKOFFICE = "https://backoffice-fredo-prod.apnl.info";
+    private static final String VELIN_URL =
+        "https://velo-vision-prod.azurewebsites.net/calais/oybike/stands.nsf/getsite?site=calais&format=json&key=veolia%27";
     private final Handler handler = new Handler();
     private String storedBikesJson = null;
     private String storedRentalsJson = null;
+    // JSON Vel'in validé, ou la chaîne "null" si la source est indisponible
+    // (le dashboard s'affiche alors quand même, avec les données Fredo seules).
+    private String storedVelinJson = null;
 
     @SuppressLint({"SetJavaScriptEnabled"})
     @Override
@@ -120,7 +132,7 @@ public class MainActivity extends Activity {
 
         // Titre
         TextView title = new TextView(this);
-        title.setText("Fredo Stations");
+        title.setText("Vel'in + Fredo");
         title.setTextColor(Color.parseColor("#f0f2f7"));
         title.setTextSize(24);
         title.setTypeface(null, android.graphics.Typeface.BOLD);
@@ -150,21 +162,64 @@ public class MainActivity extends Activity {
     private void startDataFetch(WebView view) {
         storedBikesJson = null;
         storedRentalsJson = null;
-        // Zones et locations sont récupérées en parallèle (indépendantes l'une de l'autre)
+        storedVelinJson = null;
+        // Zones Fredo, locations Fredo et stations Vel'in sont récupérées en
+        // parallèle (indépendantes les unes des autres)
         injectRentalsFetchScript(view);
         pollRentals(view, 0);
         tryInject(view, 0);
+        fetchVelin(view);
     }
 
     private void maybeInjectDashboard(WebView view) {
-        if (storedBikesJson != null && storedRentalsJson != null) {
+        if (storedBikesJson != null && storedRentalsJson != null && storedVelinJson != null) {
             hideOverlay();
             String bikes = storedBikesJson;
             String rentals = storedRentalsJson;
+            String velin = storedVelinJson;
             storedBikesJson = null;
             storedRentalsJson = null;
-            injectDashboard(view, bikes, rentals);
+            storedVelinJson = null;
+            injectDashboard(view, bikes, rentals, velin);
         }
+    }
+
+    /**
+     * Télécharge le JSON public des stations Vel'in (sans authentification).
+     * Le résultat est validé puis re-sérialisé avec org.json avant d'être
+     * injecté dans la page : une réponse HTML d'erreur ne peut donc pas casser
+     * le script. En cas d'échec on passe "null" et le dashboard n'affiche que Fredo.
+     */
+    private void fetchVelin(final WebView view) {
+        new Thread(() -> {
+            String result = "null";
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(VELIN_URL).openConnection();
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(15000);
+                conn.setRequestProperty("Accept", "application/json");
+                if (conn.getResponseCode() == 200) {
+                    StringBuilder sb = new StringBuilder();
+                    try (BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                        char[] buf = new char[8192];
+                        int n;
+                        while ((n = reader.read(buf)) != -1) sb.append(buf, 0, n);
+                    }
+                    result = new JSONObject(sb.toString()).toString();
+                }
+            } catch (Exception e) {
+                result = "null";
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+            final String json = result;
+            runOnUiThread(() -> {
+                storedVelinJson = json;
+                maybeInjectDashboard(view);
+            });
+        }).start();
     }
 
     private void tryInject(WebView view, int attempt) {
@@ -200,68 +255,76 @@ public class MainActivity extends Activity {
         );
     }
 
+    /**
+     * Lit la liste "Locations en cours" du back-office : /clientHistory/unfinished.
+     * Depuis la refonte de la page, clients ET techniciens sont dans la même liste
+     * (filtre "Techniciens" = Inclus). Une ligne = tr.ul-trip-row, avec :
+     *   - colonne "Vélo / cadenas" : numéro(s) du vélo (strong + .ul-trip-sub)
+     *   - colonne "Trajet"         : 1er .ul-trip-break = station de départ
+     *   - pastille .ul-pill "Technicien" pour les locations de technicien
+     *   - ligne de détail [data-detail-for=<id>] : data-start = "lat,lng" du départ
+     * Le pied de page indique "page X sur Y" : toutes les pages sont lues.
+     */
     private void injectRentalsFetchScript(WebView view) {
         view.evaluateJavascript(
             "(function(){" +
             "  window.__RENTALS_READY__ = undefined;" +
-            "  function parseRentals(html, type){" +
-            "    var parser = new DOMParser();" +
-            "    var doc = parser.parseFromString(html, 'text/html');" +
-            "    var active = [];" +
-            "    doc.querySelectorAll('table tbody tr').forEach(function(row){" +
-            "      var cells = row.querySelectorAll('td');" +
-            "      if(cells.length >= 3){" +
-            "        var station = '', dateHeure = '';" +
-            "        if(type === 'maintenance'){" +
-            "          dateHeure = cells[2].innerText.trim();" +
-            "          var cell3 = cells.length > 3 ? cells[3].innerText.trim() : '';" +
-            "          station = cell3.replace(/^(D\u00e9part|Depart)\\s*/i, '').trim() || 'Maintenance';" +
-            "          if(dateHeure){" +
-            "            var dp = dateHeure.split(' ');" +
-            "            if(dp.length >= 2){" +
-            "              var datePart = dp[0].replace(/(\\d{2})\\/(\\d{2})\\/\\d{2,4}/, '$1/$2');" +
-            "              dateHeure = datePart + ' - ' + dp[1].substring(0,5);" +
-            "            }" +
-            "          }" +
-            "          cells[1].innerText.trim().split('\\n').forEach(function(line){" +
-            "            var t = line.trim();" +
-            "            if(t.match(/^\\d{4,6}$/)){" +
-            "              active.push({id: t, station: station, heure: dateHeure, type: type});" +
-            "            }" +
-            "          });" +
-            "        } else {" +
-            "          var cell2 = cells[2].innerText.trim();" +
-            "          var parts = cell2.split('\\u2022');" +
-            "          station = parts.length > 1 ? parts[1].trim() : '';" +
-            "          dateHeure = parts.length > 0 ? parts[0].trim() : '';" +
-            "          if(dateHeure){" +
-            "            var dp = dateHeure.split(' ');" +
-            "            if(dp.length >= 2){" +
-            "              var datePart = dp[0].replace(/(\\d{2})\\/(\\d{2})\\/\\d{4}/, '$1/$2');" +
-            "              dateHeure = datePart + ' - ' + dp[1];" +
-            "            }" +
-            "          }" +
-            "          cells[1].innerText.trim().split('\\n').forEach(function(line){" +
-            "            var t = line.trim();" +
-            "            if(t.length === 4 && t.match(/^\\d{4}$/)){" +
-            "              active.push({id: t, station: station, heure: dateHeure, type: type});" +
-            "            }" +
-            "          });" +
-            "        }" +
+            "  var BASE = '/clientHistory/unfinished?technician=include';" +
+            "  function clean(s){ return String(s || '').replace(/[\"\\\\]/g, '').trim(); }" +
+            "  function parseRentals(html){" +
+            "    var doc = new DOMParser().parseFromString(html, 'text/html');" +
+            "    var out = [];" +
+            "    doc.querySelectorAll('tr.ul-trip-row').forEach(function(row){" +
+            "      var trip = row.getAttribute('data-trip') || '';" +
+            "      var cell = row.querySelector('td[data-label=\"Vélo / cadenas\"]');" +
+            "      if(!cell){ var tds = row.querySelectorAll('td'); cell = tds.length > 4 ? tds[4] : null; }" +
+            "      var ids = [];" +
+            "      if(cell){" +
+            "        cell.querySelectorAll('strong, .ul-trip-sub').forEach(function(e){" +
+            "          var t = e.textContent.trim();" +
+            "          if(/^\\d{4,6}$/.test(t) && ids.indexOf(t) < 0) ids.push(t);" +
+            "        });" +
+            "      }" +
+            "      var route = row.querySelector('.ul-trip-route .ul-trip-break');" +
+            "      var station = route ? clean(route.textContent) : '';" +
+            "      var tech = Array.prototype.some.call(row.querySelectorAll('.ul-pill'), function(p){" +
+            "        return /technicien/i.test(p.textContent);" +
+            "      });" +
+            "      var start = null;" +
+            "      var det = trip ? doc.querySelector('[data-detail-for=\"' + trip + '\"]') : null;" +
+            "      if(det){" +
+            "        var m = (det.getAttribute('data-start') || '').match(/(-?\\d+\\.\\d+)\\s*,\\s*(-?\\d+\\.\\d+)/);" +
+            "        if(m) start = [parseFloat(m[1]), parseFloat(m[2])];" +
+            "      }" +
+            "      if(ids.length){" +
+            "        out.push({trip: trip, ids: ids, station: station, start: start, type: tech ? 'maintenance' : 'client'});" +
             "      }" +
             "    });" +
-            "    return active;" +
+            "    var foot = doc.querySelector('.ul-foot');" +
+            "    var pm = foot ? foot.textContent.match(/page\\s+(\\d+)\\s+sur\\s+(\\d+)/i) : null;" +
+            "    return {rows: out, pages: pm ? parseInt(pm[2], 10) : 1};" +
             "  }" +
             "  function parseText(text){" +
             "    try { var json = JSON.parse(text); return json.html || text; } catch(e) { return text; }" +
             "  }" +
-            "  Promise.all([" +
-            "    fetch('/clientHistory/unfinished', {credentials:'include', headers:{'X-Requested-With':'XMLHttpRequest'}}).then(function(r){return r.text();})" +
-            "    .then(function(text){ return parseRentals(parseText(text), 'client'); })," +
-            "    fetch('/clientMaintenanceHistory/unfinished', {credentials:'include', headers:{'X-Requested-With':'XMLHttpRequest'}}).then(function(r){return r.text();})" +
-            "    .then(function(text){ return parseRentals(parseText(text), 'maintenance'); })" +
-            "  ]).then(function(results){" +
-            "    window.__RENTALS_READY__ = JSON.stringify(results[0].concat(results[1]));" +
+            "  function fetchPage(p){" +
+            "    return fetch(BASE + (p > 1 ? '&page=' + p : ''), {credentials:'include'})" +
+            "      .then(function(r){ return r.text(); })" +
+            "      .then(function(t){ return parseRentals(parseText(t)); });" +
+            "  }" +
+            "  fetchPage(1).then(function(first){" +
+            "    var jobs = [];" +
+            "    for(var p = 2; p <= Math.min(first.pages, 10); p++) jobs.push(fetchPage(p));" +
+            "    return Promise.all(jobs).then(function(rest){" +
+            "      var seen = {}, all = [];" +
+            "      [first].concat(rest).forEach(function(pg){" +
+            "        pg.rows.forEach(function(r){" +
+            "          var k = r.trip || (r.ids.join('-') + r.station);" +
+            "          if(!seen[k]){ seen[k] = 1; all.push(r); }" +
+            "        });" +
+            "      });" +
+            "      window.__RENTALS_READY__ = JSON.stringify(all);" +
+            "    });" +
             "  }).catch(function(){" +
             "    window.__RENTALS_READY__ = '[]';" +
             "  });" +
@@ -291,14 +354,15 @@ public class MainActivity extends Activity {
         }, 500);
     }
 
-    private void injectDashboard(WebView view, String bikesJson, String rentalsJson) {
+    private void injectDashboard(WebView view, String bikesJson, String rentalsJson, String velinJson) {
         try {
             java.io.InputStream is = getAssets().open("dashboard.js");
             byte[] buffer = new byte[is.available()];
             is.read(buffer);
             is.close();
             String js = new String(buffer, "UTF-8");
-            String init = "var __DATA__ = {b:" + bikesJson + ", r:" + rentalsJson + "}; " + js;
+            String init = "var __DATA__ = {b:" + bikesJson + ", r:" + rentalsJson
+                + ", v:" + velinJson + "}; " + js;
             view.evaluateJavascript(init, null);
         } catch (Exception e) {
             hideOverlay();
